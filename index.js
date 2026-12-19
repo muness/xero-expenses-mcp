@@ -20,6 +20,13 @@ import open from "open";
 import { basename, join } from "path";
 import { homedir } from "os";
 import { randomBytes, createHash } from "crypto";
+import {
+  applyBillLineItemUpdate,
+  buildBillLineItem,
+  buildCreateBillLineItems,
+  formatBillLineItem,
+  prepareAttachmentUpload,
+} from "./bill-helpers.js";
 
 // Store tokens in user's home directory
 const TOKEN_DIR = join(homedir(), ".xero-mcp");
@@ -229,6 +236,26 @@ class XeroExpensesMCP {
       }));
   }
 
+  async listTrackingCategories({ includeArchived = false } = {}) {
+    await this.ensureAuthenticated();
+    const response = await this.xero.accountingApi.getTrackingCategories(
+      this.tenantId,
+      undefined,
+      undefined,
+      includeArchived
+    );
+    return (response.body.trackingCategories || []).map((tc) => ({
+      trackingCategoryId: tc.trackingCategoryID,
+      name: tc.name,
+      status: tc.status,
+      options: (tc.options || []).map((opt) => ({
+        trackingOptionId: opt.trackingOptionID,
+        name: opt.name,
+        status: opt.status,
+      })),
+    }));
+  }
+
   async listContacts(searchTerm) {
     await this.ensureAuthenticated();
     const where = searchTerm ? `Name.Contains("${searchTerm}")` : undefined;
@@ -257,7 +284,21 @@ class XeroExpensesMCP {
     return { contactId: created.contactID, name: created.name };
   }
 
-  async createBill({ vendorName, vendorEmail, amount, description, accountCode, date, dueDate, reference }) {
+  async createBill({
+    vendorName,
+    vendorEmail,
+    amount,
+    quantity,
+    unitPrice,
+    description,
+    accountCode,
+    taxType,
+    tracking,
+    lineItems,
+    date,
+    dueDate,
+    reference,
+  }) {
     await this.ensureAuthenticated();
 
     // Find or create contact
@@ -268,6 +309,17 @@ class XeroExpensesMCP {
       contact = await this.createContact(vendorName, vendorEmail || undefined);
     }
 
+    const builtLineItems = buildCreateBillLineItems({
+      lineItems,
+      amount,
+      quantity,
+      unitPrice,
+      description,
+      accountCode,
+      taxType,
+      tracking,
+    });
+
     // Create the bill (ACCPAY invoice)
     const bill = {
       type: "ACCPAY",
@@ -275,14 +327,7 @@ class XeroExpensesMCP {
       date: date || new Date().toISOString().split("T")[0],
       dueDate: dueDate || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split("T")[0],
       reference: reference || undefined,
-      lineItems: [
-        {
-          description: description || "Expense",
-          quantity: 1,
-          unitAmount: amount,
-          accountCode: accountCode || "400", // Default expense account
-        },
-      ],
+      lineItems: builtLineItems,
       status: "DRAFT",
     };
 
@@ -292,10 +337,13 @@ class XeroExpensesMCP {
     return {
       invoiceId: created.invoiceID,
       invoiceNumber: created.invoiceNumber,
+      reference: created.reference,
       vendor: created.contact.name,
       total: created.total,
       status: created.status,
       date: created.date,
+      lineItemCount: created.lineItems?.length || 0,
+      lineItems: (created.lineItems || []).map(formatBillLineItem),
     };
   }
 
@@ -349,19 +397,26 @@ class XeroExpensesMCP {
       status: inv.status,
       date: inv.date,
       dueDate: inv.dueDate,
-      lineItems: (inv.lineItems || []).map(li => ({
-        lineItemId: li.lineItemID,
-        description: li.description,
-        quantity: li.quantity,
-        unitAmount: li.unitAmount,
-        accountCode: li.accountCode,
-        lineAmount: li.lineAmount,
-      })),
+      lineItems: (inv.lineItems || []).map(formatBillLineItem),
     };
   }
 
-  async addLineItemToBill(invoiceId, { description, amount, quantity, unitPrice, accountCode, reference }) {
+  async addLineItemToBill(
+    invoiceId,
+    { description, amount, quantity, unitPrice, accountCode, taxType, tracking, reference }
+  ) {
+    return this.addLineItemsToBill(invoiceId, {
+      lineItems: [{ description, amount, quantity, unitPrice, accountCode, taxType, tracking }],
+      reference,
+    });
+  }
+
+  async addLineItemsToBill(invoiceId, { lineItems, reference }) {
     await this.ensureAuthenticated();
+
+    if (!Array.isArray(lineItems) || lineItems.length === 0) {
+      throw new Error("lineItems must be a non-empty array");
+    }
 
     // Get existing bill
     const existingResponse = await this.xero.accountingApi.getInvoice(this.tenantId, invoiceId);
@@ -371,23 +426,14 @@ class XeroExpensesMCP {
       throw new Error(`Cannot add line items to bill with status ${existing.status}. Bill must be DRAFT.`);
     }
 
-    // Build line item: prefer quantity × unitPrice, fall back to flat amount
-    const lineItem = {
-      description: description || "Expense",
-      accountCode: accountCode || "400",
-    };
-    if (quantity != null && unitPrice != null) {
-      lineItem.quantity = quantity;
-      lineItem.unitAmount = unitPrice;
-    } else {
-      lineItem.quantity = 1;
-      lineItem.unitAmount = amount;
-    }
+    const builtItems = lineItems.map((item) =>
+      buildBillLineItem(item, { requireAccountCode: true })
+    );
 
-    // Add new line item to existing ones
+    // Add new line items to existing ones
     const updatedLineItems = [
-      ...existing.lineItems,
-      lineItem,
+      ...(existing.lineItems || []),
+      ...builtItems,
     ];
 
     // Update the bill
@@ -415,6 +461,57 @@ class XeroExpensesMCP {
       total: updated.total,
       status: updated.status,
       lineItemCount: updated.lineItems?.length || 0,
+      lineItems: (updated.lineItems || []).map(formatBillLineItem),
+    };
+  }
+
+  async updateBillLineItem(
+    invoiceId,
+    lineItemId,
+    { description, amount, quantity, unitPrice, accountCode, taxType, tracking }
+  ) {
+    await this.ensureAuthenticated();
+
+    const existingResponse = await this.xero.accountingApi.getInvoice(this.tenantId, invoiceId);
+    const existing = existingResponse.body.invoices[0];
+
+    if (existing.status !== 'DRAFT') {
+      throw new Error(`Cannot update line item on bill with status ${existing.status}. Bill must be DRAFT.`);
+    }
+
+    const updatedLineItems = applyBillLineItemUpdate(existing.lineItems, lineItemId, {
+      description,
+      amount,
+      quantity,
+      unitPrice,
+      accountCode,
+      taxType,
+      tracking,
+    });
+
+    const response = await this.xero.accountingApi.updateInvoice(
+      this.tenantId,
+      invoiceId,
+      {
+        invoices: [
+          {
+            invoiceID: invoiceId,
+            lineItems: updatedLineItems,
+          },
+        ],
+      }
+    );
+    const updated = response.body.invoices[0];
+
+    return {
+      invoiceId: updated.invoiceID,
+      invoiceNumber: updated.invoiceNumber,
+      reference: updated.reference,
+      vendor: updated.contact?.name,
+      total: updated.total,
+      status: updated.status,
+      lineItemCount: updated.lineItems?.length || 0,
+      lineItems: (updated.lineItems || []).map(formatBillLineItem),
     };
   }
 
@@ -445,39 +542,40 @@ class XeroExpensesMCP {
     };
   }
 
-  async attachFileToBill(invoiceId, filePath) {
+  async attachFileToBill(invoiceId, filePath, { fileName: fileNameOverride, overwrite = false } = {}) {
     await this.ensureAuthenticated();
 
-    const fileName = basename(filePath);
-    const fileContent = readFileSync(filePath);
-
-    // Determine mime type from extension
-    const ext = fileName.split('.').pop().toLowerCase();
-    const mimeTypes = {
-      'pdf': 'application/pdf',
-      'png': 'image/png',
-      'jpg': 'image/jpeg',
-      'jpeg': 'image/jpeg',
-      'gif': 'image/gif',
-    };
-    const mimeType = mimeTypes[ext] || 'application/octet-stream';
+    const { fileName, fileContent, mimeType, sizeBytes } = prepareAttachmentUpload(filePath, {
+      fileNameOverride,
+    });
 
     // Generate unique idempotency key to avoid conflicts
     const idempotencyKey = `bill-${invoiceId}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
-    const response = await this.xero.accountingApi.createInvoiceAttachmentByFileName(
-      this.tenantId,
-      invoiceId,
-      fileName,
-      fileContent,
-      true, // includeOnline
-      idempotencyKey,
-      { headers: { 'Content-Type': mimeType } }
-    );
+    const response = overwrite
+      ? await this.xero.accountingApi.updateInvoiceAttachmentByFileName(
+          this.tenantId,
+          invoiceId,
+          fileName,
+          fileContent,
+          idempotencyKey,
+          { headers: { 'Content-Type': mimeType } }
+        )
+      : await this.xero.accountingApi.createInvoiceAttachmentByFileName(
+          this.tenantId,
+          invoiceId,
+          fileName,
+          fileContent,
+          true, // includeOnline
+          idempotencyKey,
+          { headers: { 'Content-Type': mimeType } }
+        );
 
     return {
       attachmentId: response.body.attachments[0]?.attachmentID,
-      fileName: fileName,
+      fileName,
+      sizeBytes,
+      overwritten: Boolean(overwrite),
       success: true,
     };
   }
@@ -1107,21 +1205,77 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
-      name: "xero_create_bill",
-      description: "Create a bill (accounts payable) in Xero - use for invoices you'll pay later. NOTE: Xero has a 10 attachment limit per bill, so create multiple bills with ≤9 line items each when processing many expenses.",
+      name: "xero_list_tracking_categories",
+      description: "List Xero tracking categories and options for per-line-item allocation",
       inputSchema: {
         type: "object",
         properties: {
-          vendorName: { type: "string", description: "Name of the vendor" },
-          vendorEmail: { type: "string", description: "Email of the vendor (optional)" },
-          amount: { type: "number", description: "Total amount of the expense" },
-          description: { type: "string", description: "Description of the expense" },
-          accountCode: { type: "string", description: "Xero account code (e.g., '400' for expenses)" },
-          date: { type: "string", description: "Invoice date (YYYY-MM-DD)" },
-          dueDate: { type: "string", description: "Due date (YYYY-MM-DD)" },
-          reference: { type: "string", description: "Reference number from the invoice" },
+          includeArchived: { type: "boolean", description: "Include archived categories/options (default false)" },
         },
-        required: ["vendorName", "amount", "description"],
+      },
+    },
+    {
+      name: "xero_create_bill",
+      description: "Create a DRAFT bill (accounts payable) in Xero with either a single line item or an array of lineItems where each line has its own accountCode, taxType, and tracking categories. Prefer attaching one merged receipt packet PDF per bill (≤10 MB) to avoid Xero's 10-attachment cap.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          vendorName: { type: "string", description: "Name of the vendor (e.g., reimbursement contact)" },
+          vendorEmail: { type: "string", description: "Email of the vendor (optional)" },
+          amount: { type: "number", description: "Single-line total amount (omit when providing lineItems[])" },
+          quantity: { type: "number", description: "Single-line quantity (use with unitPrice)" },
+          unitPrice: { type: "number", description: "Single-line unit price (use with quantity)" },
+          description: { type: "string", description: "Single-line description (omit when providing lineItems[])" },
+          accountCode: { type: "string", description: "Single-line Xero account code (e.g., '651', '678')" },
+          taxType: { type: "string", description: "Optional Xero taxType for single-line bill (e.g., 'NONE')" },
+          tracking: {
+            type: "array",
+            maxItems: 2,
+            description: "Optional tracking categories (max 2) for single-line bill",
+            items: {
+              type: "object",
+              properties: {
+                name: { type: "string", description: "Tracking category name" },
+                option: { type: "string", description: "Tracking option name" },
+                trackingCategoryID: { type: "string" },
+                trackingOptionID: { type: "string" },
+              },
+            },
+          },
+          lineItems: {
+            type: "array",
+            description: "Per-line-item allocations for a multi-line bill (each with its own accountCode, optional taxType, optional tracking)",
+            items: {
+              type: "object",
+              properties: {
+                description: { type: "string", description: "Line description (e.g., '2026-12-03 Amazon — USB-C Hub')" },
+                amount: { type: "number", description: "Flat amount for this line" },
+                quantity: { type: "number", description: "Quantity (use with unitPrice)" },
+                unitPrice: { type: "number", description: "Unit price (use with quantity)" },
+                accountCode: { type: "string", description: "Xero expense account code for this line (e.g., '651', '678')" },
+                taxType: { type: "string", description: "Optional Xero taxType for this line" },
+                tracking: {
+                  type: "array",
+                  maxItems: 2,
+                  items: {
+                    type: "object",
+                    properties: {
+                      name: { type: "string" },
+                      option: { type: "string" },
+                      trackingCategoryID: { type: "string" },
+                      trackingOptionID: { type: "string" },
+                    },
+                  },
+                },
+              },
+              required: ["description", "accountCode"],
+            },
+          },
+          date: { type: "string", description: "Bill date (YYYY-MM-DD, e.g., end of expense month)" },
+          dueDate: { type: "string", description: "Due date (YYYY-MM-DD)" },
+          reference: { type: "string", description: "Bill reference (e.g., 'Expenses December 2026')" },
+        },
+        required: ["vendorName"],
       },
     },
     {
@@ -1136,7 +1290,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "xero_get_bill",
-      description: "Get details of a specific bill including all line items",
+      description: "Get details of a specific bill including all line items and their accountCode, taxType, and tracking allocations",
       inputSchema: {
         type: "object",
         properties: {
@@ -1147,7 +1301,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "xero_add_line_item_to_bill",
-      description: "Add a line item to an existing DRAFT bill or invoice. Supports both flat amount (amount) and quantity × unit price (quantity + unitPrice). NOTE: Keep ≤9 line items per bill due to Xero's 10 attachment limit.",
+      description: "Add a line item with per-line accountCode, optional taxType, and optional tracking categories to an existing DRAFT bill. Supports flat amount or quantity × unitPrice.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1156,10 +1310,98 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           amount: { type: "number", description: "Flat amount (used when quantity/unitPrice not provided)" },
           quantity: { type: "number", description: "Quantity (e.g., hours worked). Use with unitPrice." },
           unitPrice: { type: "number", description: "Price per unit (e.g., hourly rate). Use with quantity." },
-          accountCode: { type: "string", description: "Xero account code (e.g., '678' for software, '200' for sales)" },
+          accountCode: { type: "string", description: "Xero account code (e.g., '651' hardware, '678' software)" },
+          taxType: { type: "string", description: "Optional Xero taxType for this line item" },
+          tracking: {
+            type: "array",
+            maxItems: 2,
+            description: "Optional tracking categories (max 2) for this line item",
+            items: {
+              type: "object",
+              properties: {
+                name: { type: "string" },
+                option: { type: "string" },
+                trackingCategoryID: { type: "string" },
+                trackingOptionID: { type: "string" },
+              },
+            },
+          },
           reference: { type: "string", description: "Reference to append (e.g., invoice number)" },
         },
         required: ["invoiceId", "description", "accountCode"],
+      },
+    },
+    {
+      name: "xero_add_line_items_to_bill",
+      description: "Append multiple line items (each with its own accountCode, optional taxType, and optional tracking) to an existing DRAFT bill in one update",
+      inputSchema: {
+        type: "object",
+        properties: {
+          invoiceId: { type: "string", description: "The Xero invoice/bill ID" },
+          lineItems: {
+            type: "array",
+            description: "Line items to append, each with its own allocation",
+            items: {
+              type: "object",
+              properties: {
+                description: { type: "string" },
+                amount: { type: "number" },
+                quantity: { type: "number" },
+                unitPrice: { type: "number" },
+                accountCode: { type: "string" },
+                taxType: { type: "string" },
+                tracking: {
+                  type: "array",
+                  maxItems: 2,
+                  items: {
+                    type: "object",
+                    properties: {
+                      name: { type: "string" },
+                      option: { type: "string" },
+                      trackingCategoryID: { type: "string" },
+                      trackingOptionID: { type: "string" },
+                    },
+                  },
+                },
+              },
+              required: ["description", "accountCode"],
+            },
+          },
+          reference: { type: "string", description: "Optional reference suffix to append" },
+        },
+        required: ["invoiceId", "lineItems"],
+      },
+    },
+    {
+      name: "xero_update_bill_line_item",
+      description: "Update a single line item's accountCode, taxType, tracking, description, or amount on an existing DRAFT bill without altering other lines",
+      inputSchema: {
+        type: "object",
+        properties: {
+          invoiceId: { type: "string", description: "The Xero invoice/bill ID" },
+          lineItemId: { type: "string", description: "The Xero lineItemId from xero_get_bill" },
+          description: { type: "string", description: "Updated line description (optional)" },
+          amount: { type: "number", description: "Updated flat amount (optional)" },
+          quantity: { type: "number", description: "Updated quantity (use with unitPrice)" },
+          unitPrice: { type: "number", description: "Updated unit price (use with quantity)" },
+          accountCode: { type: "string", description: "Updated Xero account code (e.g., '651', '678')" },
+          taxType: { type: "string", description: "Updated Xero taxType (optional)" },
+          tracking: {
+            type: "array",
+            maxItems: 2,
+            description: "Updated tracking categories (max 2; pass [] to clear)",
+            items: {
+              type: "object",
+              properties: {
+                name: { type: "string" },
+                option: { type: "string" },
+                trackingCategoryID: { type: "string" },
+                trackingOptionID: { type: "string" },
+              },
+            },
+          },
+        },
+        required: ["invoiceId", "lineItemId"],
       },
     },
     {
@@ -1193,12 +1435,14 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "xero_attach_file",
-      description: "Attach a file (PDF, image) to an existing Xero bill. NOTE: Xero has a 10 attachment limit per bill - create multiple bills if you have more than 9 expenses.",
+      description: "Attach a file (PDF, image) to an existing Xero bill (max 10 MB per file, 10 attachments per bill). Set overwrite=true to replace an existing merged receipt packet PDF by filename.",
       inputSchema: {
         type: "object",
         properties: {
           invoiceId: { type: "string", description: "The Xero invoice/bill ID" },
           filePath: { type: "string", description: "Path to the file to attach" },
+          fileName: { type: "string", description: "Optional override filename in Xero (useful for stable packet names like Expenses-2026-12-Receipts.pdf)" },
+          overwrite: { type: "boolean", description: "If true, uses PUT to replace an existing attachment with the same filename instead of adding a duplicate" },
         },
         required: ["invoiceId", "filePath"],
       },
@@ -1429,6 +1673,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
       }
 
+      case "xero_list_tracking_categories": {
+        const categories = await xeroExpenses.listTrackingCategories({
+          includeArchived: Boolean(args?.includeArchived),
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(categories, null, 2) }],
+        };
+      }
+
       case "xero_create_bill": {
         const result = await xeroExpenses.createBill(args);
         return {
@@ -1457,7 +1710,34 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           quantity: args.quantity,
           unitPrice: args.unitPrice,
           accountCode: args.accountCode,
+          taxType: args.taxType,
+          tracking: args.tracking,
           reference: args.reference,
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        };
+      }
+
+      case "xero_add_line_items_to_bill": {
+        const result = await xeroExpenses.addLineItemsToBill(args.invoiceId, {
+          lineItems: args.lineItems,
+          reference: args.reference,
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        };
+      }
+
+      case "xero_update_bill_line_item": {
+        const result = await xeroExpenses.updateBillLineItem(args.invoiceId, args.lineItemId, {
+          description: args.description,
+          amount: args.amount,
+          quantity: args.quantity,
+          unitPrice: args.unitPrice,
+          accountCode: args.accountCode,
+          taxType: args.taxType,
+          tracking: args.tracking,
         });
         return {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
@@ -1479,7 +1759,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "xero_attach_file": {
-        const result = await xeroExpenses.attachFileToBill(args.invoiceId, args.filePath);
+        const result = await xeroExpenses.attachFileToBill(args.invoiceId, args.filePath, {
+          fileName: args.fileName,
+          overwrite: Boolean(args.overwrite),
+        });
         return {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
         };

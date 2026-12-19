@@ -76,21 +76,32 @@ On first use, the server will open a browser for Xero OAuth. After authenticatin
 - `xero_list_accounts` - List expense accounts/categories
 - `xero_list_bank_accounts` - List bank accounts
 - `xero_list_contacts` - Search vendors/contacts
-- `xero_list_users` - List organization users (for expense claims)
+- `xero_list_tracking_categories` - List tracking categories and options for per-line allocation
+- `xero_list_users` - List organization users (for legacy expense claims)
 
 ### Invoices (Accounts Receivable)
 - `xero_create_invoice` - Create a sales invoice to send to customers
+- `xero_list_draft_invoices` - List draft sales invoices
+- `xero_get_invoice` - Get sales invoice details
+- `xero_update_draft_invoice` - Update a draft sales invoice
+- `xero_delete_draft_invoice` - Delete a draft sales invoice
 - `xero_attach_file_to_invoice` - Attach file to an invoice
 
-### Bills (Accounts Payable)
-- `xero_create_bill` - Create a bill for future payment
-- `xero_attach_file` - Attach file to a bill
+### Bills (Accounts Payable — recommended for reimbursements)
+- `xero_create_bill` - Create a DRAFT bill with single line or `lineItems[]` (per-line `accountCode`, `taxType`, `tracking`)
+- `xero_list_draft_bills` - List draft bills
+- `xero_get_bill` - Get bill details including per-line allocations
+- `xero_add_line_item_to_bill` - Add one allocated line item to a DRAFT bill
+- `xero_add_line_items_to_bill` - Append multiple allocated line items to a DRAFT bill in one call
+- `xero_update_bill_line_item` - Reallocate or edit one line item on a DRAFT bill
+- `xero_submit_bill` - Change a DRAFT bill to SUBMITTED
+- `xero_attach_file` - Attach a file (≤10 MB) to a bill; supports `fileName` override and `overwrite: true` for replacing a merged receipt packet PDF
 
 ### Expenses (Bank Transactions)
 - `xero_create_expense` - Create a "Spend Money" transaction
 - `xero_attach_file_to_expense` - Attach file to an expense
 
-### Expense Claims (deprecated Feb 2026)
+### Expense Claims (deprecated Feb 2027)
 - `xero_create_expense_claim` - Create receipt + expense claim
 - `xero_attach_file_to_receipt` - Attach file to a receipt
 
