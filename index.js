@@ -59,11 +59,14 @@ class XeroExpensesMCP {
         "openid",
         "profile",
         "email",
-        "accounting.transactions",
+        "accounting.invoices",
+        "accounting.payments",
+        "accounting.banktransactions",
+        "accounting.manualjournals",
         "accounting.contacts",
-        "accounting.settings.read",
+        "accounting.settings",
         "accounting.attachments",
-        "offline_access",
+        "offline_access"
       ],
     };
 
@@ -74,7 +77,9 @@ class XeroExpensesMCP {
     }
 
     this.xero = new XeroClient(config);
+    this.scopes = config.scopes;
     this.tenantId = null;
+    this.callbackServer = null;
 
     // Ensure token directory exists
     if (!existsSync(TOKEN_DIR)) {
@@ -83,46 +88,98 @@ class XeroExpensesMCP {
   }
 
   async loadTokens() {
-    if (existsSync(TOKEN_PATH)) {
-      const tokens = JSON.parse(readFileSync(TOKEN_PATH, "utf8"));
-      this.xero.setTokenSet(tokens);
+    if (!existsSync(TOKEN_PATH)) return false;
 
-      const tokenSet = this.xero.readTokenSet();
-      if (tokenSet && tokenSet.expired && tokenSet.expired()) {
-        await this.xero.refreshToken();
-        this.saveTokens();
-      }
-
-      const tenants = await this.xero.updateTenants();
-      this.tenantId = tenants[0]?.tenantId;
-      return true;
+    let tokens;
+    try {
+      tokens = JSON.parse(readFileSync(TOKEN_PATH, "utf8"));
+    } catch (_) {
+      return false;
     }
-    return false;
+
+    // Guard: must have a refresh_token to be usable
+    if (!tokens || !tokens.refresh_token) return false;
+
+    this.xero.setTokenSet(tokens);
+
+    // Proactively refresh if the access token is expired OR expiring within 5 minutes.
+    // This ensures we always capture the rotated refresh token before making API calls.
+    const tokenSet = this.xero.readTokenSet();
+    const expiresAt = tokenSet?.expires_at; // unix seconds (from openid-client)
+    const secondsUntilExpiry = expiresAt ? expiresAt - Date.now() / 1000 : -1;
+    const shouldRefresh =
+      (tokenSet?.expired && tokenSet.expired()) || secondsUntilExpiry < 300;
+
+    if (shouldRefresh) {
+      try {
+        await this.xero.refreshToken();
+        // Save immediately — Xero rotates the refresh token on every use.
+        // Failing to persist here is what causes daily re-auth.
+        this.saveTokens();
+      } catch (refreshError) {
+        // Refresh token is expired (60-day limit) or revoked — delete saved
+        // tokens so the caller triggers a clean re-authentication flow.
+        console.error(
+          "Xero refresh token expired or invalid — re-authentication required:",
+          refreshError.message
+        );
+        try { writeFileSync(TOKEN_PATH, "{}"); } catch (_) { /* ignore */ }
+        return false;
+      }
+    }
+
+    const tenants = await this.xero.updateTenants();
+    this.tenantId = tenants[0]?.tenantId;
+
+    // Always save after updateTenants() — the xero-node SDK may have silently
+    // rotated the refresh token during this call.  Without this save the old
+    // (now-invalidated) refresh token remains on disk and causes re-auth on
+    // the next process restart.
+    this.saveTokens();
+
+    return true;
   }
 
   saveTokens() {
     const tokenSet = this.xero.readTokenSet();
-    if (tokenSet) {
+    if (tokenSet && Object.keys(tokenSet).length > 0) {
       writeFileSync(TOKEN_PATH, JSON.stringify(tokenSet, null, 2));
     }
   }
 
-  async authenticate() {
+  /**
+   * Returns true when the current in-memory access token is expired or will
+   * expire within `bufferSeconds` (default 5 minutes).  Used by
+   * ensureAuthenticated() to proactively refresh mid-session.
+   */
+  isTokenExpiringSoon(bufferSeconds = 300) {
+    const tokenSet = this.xero.readTokenSet();
+    if (!tokenSet) return true;
+    if (tokenSet.expired && tokenSet.expired()) return true;
+    const expiresAt = tokenSet.expires_at; // unix seconds
+    if (expiresAt == null) return false;
+    return expiresAt - Date.now() / 1000 < bufferSeconds;
+  }
+
+  async authenticate({ waitForCompletion = false } = {}) {
+    // If a callback server is already running, auth is already in progress
+    if (this.callbackServer) {
+      throw new Error(
+        "Xero authentication is already in progress. Please complete the sign-in in the browser window that was opened, then retry this tool call."
+      );
+    }
+
     const redirectUri = process.env.XERO_REDIRECT_URI || "http://localhost:3000/callback";
     const clientId = process.env.XERO_CLIENT_ID;
     const clientSecret = process.env.XERO_CLIENT_SECRET;
-    const port = 3000;
+    const port = Number(new URL(redirectUri).port) || 3000;
 
     // Generate PKCE values
     const codeVerifier = generateCodeVerifier();
     const codeChallenge = generateCodeChallenge(codeVerifier);
 
-    // Build authorization URL
-    const scopes = [
-      "openid", "profile", "email",
-      "accounting.transactions", "accounting.contacts",
-      "accounting.settings.read", "accounting.attachments", "offline_access"
-    ].join(" ");
+    // Build authorization URL using the same scopes as the XeroClient config
+    const scopes = this.scopes.join(" ");
 
     const authUrl = new URL("https://login.xero.com/identity/connect/authorize");
     authUrl.searchParams.set("response_type", "code");
@@ -132,77 +189,147 @@ class XeroExpensesMCP {
     authUrl.searchParams.set("code_challenge", codeChallenge);
     authUrl.searchParams.set("code_challenge_method", "S256");
 
-    return new Promise((resolve, reject) => {
-      const server = createServer(async (req, res) => {
-        const url = new URL(req.url, `http://localhost:${port}`);
+    let resolveAuth;
+    let rejectAuth;
+    const authDone = new Promise((resolve, reject) => {
+      resolveAuth = resolve;
+      rejectAuth = reject;
+    });
 
-        if (url.pathname === "/callback") {
-          const code = url.searchParams.get("code");
+    // Start the callback server. For MCP tool calls (waitForCompletion=false),
+    // return immediately with an instructional error so the MCP host does not
+    // time out while the user signs in. For standalone `node index.js auth`,
+    // await completion until tokens are saved.
+    this.callbackServer = createServer(async (req, res) => {
+      const url = new URL(req.url, `http://localhost:${port}`);
 
-          if (code) {
-            try {
-              // Exchange code for tokens using PKCE
-              const tokenUrl = "https://identity.xero.com/connect/token";
-              const body = new URLSearchParams({
-                grant_type: "authorization_code",
-                code: code,
-                redirect_uri: redirectUri,
-                client_id: clientId,
-                code_verifier: codeVerifier,
-              });
+      if (url.pathname === "/callback") {
+        const code = url.searchParams.get("code");
+        const errorParam = url.searchParams.get("error");
 
-              // Add client_secret if available (Web app mode)
-              if (clientSecret) {
-                body.set("client_secret", clientSecret);
-              }
+        if (errorParam) {
+          const err = new Error(`Xero OAuth error: ${errorParam}`);
+          res.writeHead(400, { "Content-Type": "text/html" });
+          res.end(`<h1>Authentication Error</h1><p>${err.message}</p>`);
+          this.callbackServer?.close();
+          this.callbackServer = null;
+          rejectAuth(err);
+          return;
+        }
 
-              const tokenResponse = await fetch(tokenUrl, {
-                method: "POST",
-                headers: { "Content-Type": "application/x-www-form-urlencoded" },
-                body: body.toString(),
-              });
+        if (code) {
+          try {
+            // Exchange code for tokens using PKCE
+            const tokenUrl = "https://identity.xero.com/connect/token";
+            const body = new URLSearchParams({
+              grant_type: "authorization_code",
+              code: code,
+              redirect_uri: redirectUri,
+              client_id: clientId,
+              code_verifier: codeVerifier,
+            });
 
-              if (!tokenResponse.ok) {
-                const errorText = await tokenResponse.text();
-                throw new Error(`Token exchange failed: ${errorText}`);
-              }
-
-              const tokens = await tokenResponse.json();
-
-              // Set tokens on XeroClient
-              this.xero.setTokenSet(tokens);
-              this.saveTokens();
-
-              const tenants = await this.xero.updateTenants();
-              this.tenantId = tenants[0]?.tenantId;
-
-              res.writeHead(200, { "Content-Type": "text/html" });
-              res.end("<h1>Authentication successful!</h1><p>You can close this window.</p>");
-              server.close();
-              resolve(true);
-            } catch (error) {
-              res.writeHead(500, { "Content-Type": "text/html" });
-              res.end(`<h1>Error</h1><p>${error.message}</p>`);
-              server.close();
-              reject(error);
+            // Add client_secret if available (Web app mode)
+            if (clientSecret) {
+              body.set("client_secret", clientSecret);
             }
+
+            const tokenResponse = await fetch(tokenUrl, {
+              method: "POST",
+              headers: { "Content-Type": "application/x-www-form-urlencoded" },
+              body: body.toString(),
+            });
+
+            if (!tokenResponse.ok) {
+              const errorText = await tokenResponse.text();
+              throw new Error(`Token exchange failed: ${errorText}`);
+            }
+
+            const tokens = await tokenResponse.json();
+
+            // Set tokens on XeroClient
+            this.xero.setTokenSet(tokens);
+            this.saveTokens();
+
+            const tenants = await this.xero.updateTenants();
+            this.tenantId = tenants[0]?.tenantId;
+            this.saveTokens();
+
+            res.writeHead(200, { "Content-Type": "text/html" });
+            res.end("<h1>Authentication successful!</h1><p>You can close this window and return to your assistant.</p>");
+            resolveAuth(true);
+          } catch (error) {
+            res.writeHead(500, { "Content-Type": "text/html" });
+            res.end(`<h1>Authentication Error</h1><p>${error.message}</p>`);
+            console.error("Xero OAuth callback error:", error.message);
+            rejectAuth(error);
+          } finally {
+            this.callbackServer?.close();
+            this.callbackServer = null;
           }
         }
-      });
-
-      server.listen(port, async () => {
-        console.error(`Opening browser for Xero authentication on port ${port}...`);
-        await open(authUrl.toString());
-      });
-
-      setTimeout(() => {
-        server.close();
-        reject(new Error("Authentication timed out after 5 minutes"));
-      }, 300000);
+      }
     });
+
+    this.callbackServer.listen(port, async () => {
+      console.error(`Xero authentication required. Opening browser on port ${port}...`);
+      await open(authUrl.toString());
+    });
+
+    // Clean up the server if the user never completes auth
+    const timeoutId = setTimeout(() => {
+      if (this.callbackServer) {
+        this.callbackServer.close();
+        this.callbackServer = null;
+        console.error("Authentication timed out after 5 minutes");
+        rejectAuth(new Error("Authentication timed out after 5 minutes"));
+      }
+    }, 300000);
+    timeoutId.unref?.();
+
+    if (waitForCompletion) {
+      try {
+        await authDone;
+        return true;
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+
+    // Prevent unhandled rejection if background callback fails after MCP tool returned
+    authDone.catch(() => {});
+
+    // Throw immediately so the tool call returns to the user right away.
+    // The callback server continues running in the background.
+    throw new Error(
+      "Xero authentication required. A browser window has been opened — please sign in to Xero there. " +
+      "Once you have completed the sign-in, retry this tool call."
+    );
   }
 
   async ensureAuthenticated() {
+    // Fast path: already authenticated this session — just check token health.
+    // Calling loadTokens() (and updateTenants()) on every single tool invocation
+    // is expensive AND dangerous: updateTenants() can silently rotate the
+    // refresh token and those rotated tokens were never being saved, which is
+    // the primary cause of daily re-authentication.
+    if (this.tenantId) {
+      if (this.isTokenExpiringSoon()) {
+        try {
+          await this.xero.refreshToken();
+          this.saveTokens();
+        } catch (error) {
+          // Refresh failed mid-session — fall through to full re-auth below.
+          console.error("Mid-session token refresh failed:", error.message);
+          this.tenantId = null;
+          try { writeFileSync(TOKEN_PATH, "{}"); } catch (_) { /* ignore */ }
+          await this.authenticate();
+        }
+      }
+      return true;
+    }
+
+    // Slow path: first call this session — load from disk.
     const hasTokens = await this.loadTokens().catch(() => false);
     if (!hasTokens || !this.tenantId) {
       await this.authenticate();
@@ -1172,6 +1299,103 @@ class XeroExpensesMCP {
       hasAttachments: r.hasAttachments,
     }));
   }
+
+  async authorizeBill(invoiceId) {
+    await this.ensureAuthenticated();
+
+    const response = await this.xero.accountingApi.updateOrCreateInvoices(
+      this.tenantId,
+      {
+        invoices: [
+          {
+            invoiceID: invoiceId,
+            status: 'AUTHORISED',
+          },
+        ],
+      },
+      /* summarizeErrors = */ false,
+    );
+
+    const inv = response.body.invoices && response.body.invoices[0];
+    if (!inv) {
+      throw new Error(`No invoice returned for ${invoiceId}`);
+    }
+    if (inv.hasErrors || (inv.validationErrors && inv.validationErrors.length)) {
+      const msgs = (inv.validationErrors || []).map((e) => e.message).join('; ');
+      throw new Error(`Xero rejected authorisation of ${invoiceId}: ${msgs}`);
+    }
+
+    return {
+      invoiceId: inv.invoiceID,
+      reference: inv.reference,
+      vendor: inv.contact?.name,
+      total: inv.total,
+      amountDue: inv.amountDue,
+      status: inv.status,
+      type: inv.type,
+    };
+  }
+
+  async createPayment({ invoiceId, accountCode, accountId, date, amount, reference }) {
+    await this.ensureAuthenticated();
+
+    if (!accountCode && !accountId) {
+      throw new Error('Provide accountCode OR accountId for the payment source');
+    }
+    if (accountCode && accountId) {
+      throw new Error('Provide accountCode OR accountId, not both');
+    }
+
+    // If amount not supplied, look up the bill's outstanding balance so the
+    // payment fully settles it.
+    let paymentAmount = amount;
+    if (paymentAmount == null) {
+      const billResp = await this.xero.accountingApi.getInvoice(this.tenantId, invoiceId);
+      const bill = billResp.body.invoices && billResp.body.invoices[0];
+      if (!bill) throw new Error(`Bill ${invoiceId} not found`);
+      if (bill.status !== 'AUTHORISED') {
+        throw new Error(
+          `Bill ${invoiceId} has status ${bill.status} — must be AUTHORISED before recording a payment. ` +
+          `Call xero_authorize_bill first.`,
+        );
+      }
+      paymentAmount = bill.amountDue;
+      if (paymentAmount <= 0) {
+        throw new Error(`Bill ${invoiceId} has amountDue=${paymentAmount} — already paid?`);
+      }
+    }
+
+    const payment = {
+      invoice: { invoiceID: invoiceId },
+      account: accountCode ? { code: accountCode } : { accountID: accountId },
+      date: date,
+      amount: paymentAmount,
+    };
+    if (reference) payment.reference = reference;
+
+    const response = await this.xero.accountingApi.createPayments(this.tenantId, {
+      payments: [payment],
+    });
+
+    const created = response.body.payments && response.body.payments[0];
+    if (!created) {
+      throw new Error(`No payment returned for invoice ${invoiceId}`);
+    }
+    if (created.hasErrors || (created.validationErrors && created.validationErrors.length)) {
+      const msgs = (created.validationErrors || []).map((e) => e.message).join('; ');
+      throw new Error(`Xero rejected payment for ${invoiceId}: ${msgs}`);
+    }
+
+    return {
+      paymentId: created.paymentID,
+      invoiceId: created.invoice?.invoiceID,
+      account: created.account?.code || created.account?.accountID,
+      date: created.date,
+      amount: created.amount,
+      reference: created.reference,
+      status: created.status,
+    };
+  }
 }
 
 // MCP Server setup
@@ -1643,6 +1867,65 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
       },
     },
+    {
+      name: "xero_authorize_bill",
+      description:
+        "Approve a bill: move a DRAFT or SUBMITTED ACCPAY invoice to AUTHORISED status. " +
+        "AUTHORISED bills appear in \"Awaiting Payment\" in Xero and post their input VAT " +
+        "to the VAT return on the bill date.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          invoiceId: {
+            type: "string",
+            description: "The Xero InvoiceID (UUID) of the bill to authorise.",
+          },
+        },
+        required: ["invoiceId"],
+      },
+    },
+    {
+      name: "xero_create_payment",
+      description:
+        "Record a payment against an AUTHORISED bill (ACCPAY invoice). The source " +
+        "account MUST be a BANK-type account in Xero — regular asset/expense accounts " +
+        "will be rejected. If \"625 Cash in Hand\" isn't showing up, add it as a Bank " +
+        "account in Accounting → Bank accounts → Add Bank Account → \"Add it anyway\".",
+      inputSchema: {
+        type: "object",
+        properties: {
+          invoiceId: {
+            type: "string",
+            description: "The Xero InvoiceID (UUID) of the bill being paid.",
+          },
+          accountCode: {
+            type: "string",
+            description:
+              "Code of the BANK-type account to pay from (e.g., \"625\" for Cash in Hand). " +
+              "Provide either accountCode OR accountId, not both.",
+          },
+          accountId: {
+            type: "string",
+            description: "UUID of the BANK-type account (alternative to accountCode).",
+          },
+          date: {
+            type: "string",
+            description: "Payment date in YYYY-MM-DD format (e.g., \"2025-09-20\").",
+          },
+          amount: {
+            type: "number",
+            description:
+              "Payment amount. Optional — if omitted, defaults to the bill's " +
+              "outstanding balance (AmountDue), which fully settles the bill.",
+          },
+          reference: {
+            type: "string",
+            description: "Optional payment reference / memo.",
+          },
+        },
+        required: ["invoiceId", "date"],
+      },
+    },
   ],
 }));
 
@@ -1876,6 +2159,20 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
       }
 
+      case "xero_authorize_bill": {
+        const result = await xeroExpenses.authorizeBill(args.invoiceId);
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        };
+      }
+
+      case "xero_create_payment": {
+        const result = await xeroExpenses.createPayment(args);
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        };
+      }
+
       default:
         return { content: [{ type: "text", text: `Unknown tool: ${name}` }] };
     }
@@ -1891,7 +2188,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 });
 
 if (process.argv[2] === "auth") {
-  await xeroExpenses.authenticate();
+  await xeroExpenses.authenticate({ waitForCompletion: true });
   console.log(`Authenticated Xero tenant ${xeroExpenses.tenantId} and saved tokens to ${TOKEN_PATH}`);
   process.exit(0);
 }
