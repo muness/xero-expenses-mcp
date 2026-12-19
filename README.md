@@ -68,7 +68,13 @@ Then set environment variables in your shell or `.env` file.
 
 ## Authentication
 
-On first use, the server will open a browser for Xero OAuth. After authenticating, tokens are stored in `~/.xero-mcp/token.json`.
+Run standalone interactive OAuth (avoids MCP tool-call timeouts during browser login):
+
+```bash
+XERO_CLIENT_ID=... node index.js auth
+```
+
+Tokens are stored in `~/.xero-mcp/token.json` and automatically refreshed by the MCP server.
 
 ## Available Tools
 

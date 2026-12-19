@@ -1890,5 +1890,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 });
 
+if (process.argv[2] === "auth") {
+  await xeroExpenses.authenticate();
+  console.log(`Authenticated Xero tenant ${xeroExpenses.tenantId} and saved tokens to ${TOKEN_PATH}`);
+  process.exit(0);
+}
+
 const transport = new StdioServerTransport();
 await server.connect(transport);
